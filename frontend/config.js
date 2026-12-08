@@ -1,1 +1,1 @@
-window.MEDSEG_API = "https://medsegassist-backend.onrender.com";
+window.MEDSEG_API = "https://households-apparel-rehab-palmer.trycloudflare.com";
