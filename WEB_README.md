@@ -1,0 +1,4 @@
+# MedSegAssist Web
+Python 3.11 recommended. Windows: run START.bat, then open http://127.0.0.1:8000. Alternatively create a venv, pip install -r requirements.txt, python -m uvicorn app:app --port 8000.
+Original inference.py retained. Weights download on first use from the original GitHub release; alternatively put trusted .pt files in models/. CT requires TotalSegmentator and NIfTI, processes one selected slice only. X-ray/MRI/US accept PNG/JPG. First inference can be slow. Sample images included for X-ray/MRI/US.
+SQLite and uploads are stored in data/. Local research prototype only: no authentication, automatic anonymization, clinical validation, DICOM, 3D volume, LLM or separate mask editing. Use only deidentified research images. Report text is deterministic from actual inference, not GenAI. Browser print can save approved report as PDF. No fabricated predictions.

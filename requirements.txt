@@ -1,0 +1,13 @@
+torch>=2.1
+segmentation-models-pytorch>=0.3.3
+opencv-python
+numpy
+pandas
+matplotlib
+nibabel
+kagglehub
+TotalSegmentator
+torchxrayvision
+fastapi
+uvicorn
+python-multipart

@@ -1,0 +1,9 @@
+зураг,загвар,train,test,эцсийн loss,HeadNeckCancer Dice,EsophagusCancer Dice,LungCancer Dice,LiverCancer Dice,AdrenalCancer Dice,PancreaticCancer Dice,ColonCancer Dice,EndometrialCancer Dice,WholeBody Dice,дундаж Dice,хоргүй хавдар Dice,хортой хавдар Dice,хаван Dice,идэвхгүй хавдар Dice,идэвхтэй хавдар Dice,Atelectasis Dice,Calcification Dice,Cardiomegaly Dice,Consolidation Dice,Diffuse Nodule Dice,Effusion Dice,Emphysema Dice,Fibrosis Dice,Fracture Dice,Mass Dice,Nodule Dice,Pleural Thickening Dice,Pneumothorax Dice
+ct,baseline,4213,1052,0.208,0.626,0.282,0.0,0.04,0.51,0.373,0.0,0.71,0.0,0.282,,,,,,,,,,,,,,,,,,
+ct,эрхтэнд суурилсан,4213,1052,0.163,0.63,0.469,0.0,0.354,0.571,0.349,0.221,0.767,0.019,0.376,,,,,,,,,,,,,,,,,,
+us,baseline,586,146,0.104,,,,,,,,,,0.431,0.148,0.714,,,,,,,,,,,,,,,,
+us,эрхтэнд суурилсан,586,146,0.189,,,,,,,,,,0.4,0.123,0.678,,,,,,,,,,,,,,,,
+mri,baseline,5820,1440,0.263,,,,,,,,,,0.58,,,0.741,0.446,0.554,,,,,,,,,,,,,
+mri,эрхтэнд суурилсан,5820,1440,0.263,,,,,,,,,,0.583,,,0.732,0.483,0.533,,,,,,,,,,,,,
+xray,baseline,2863,715,0.449,,,,,,,,,,0.196,,,,,,0.159,0.0,0.444,0.395,0.164,0.481,0.565,0.113,0.0,0.0,0.0,0.223,0.0
+xray,эрхтэнд суурилсан,2863,715,0.589,,,,,,,,,,0.166,,,,,,0.0,0.0,0.52,0.394,0.0,0.454,0.45,0.083,0.0,0.0,0.0,0.19,0.061
