@@ -1,1 +1,1 @@
-window.MEDSEG_API = "https://households-apparel-rehab-palmer.trycloudflare.com";
+window.MEDSEG_API = "https://dollar-always-edwards-recently.trycloudflare.com";
