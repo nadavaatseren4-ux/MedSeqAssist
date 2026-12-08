@@ -2,11 +2,15 @@ from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
-import sqlite3,json,uuid,threading,datetime,shutil
+import sqlite3,json,uuid,threading,datetime,shutil,os
+from fastapi.middleware.cors import CORSMiddleware
 from concurrent.futures import ThreadPoolExecutor
 ROOT=Path(__file__).resolve().parent
-DATA=ROOT/'data'; DATA.mkdir(exist_ok=True)
+DATA=Path(os.getenv('MEDSEG_DATA',str(ROOT/'data'))); DATA.mkdir(parents=True,exist_ok=True)
 app=FastAPI(); pool=ThreadPoolExecutor(max_workers=1)
+app.add_middleware(CORSMiddleware, allow_origins=[x.strip() for x in os.getenv("MEDSEG_ORIGINS", "http://localhost:3000").split(",") if x.strip()], allow_methods=["GET","POST"], allow_headers=["*"])
+@app.get("/api/health")
+def health(): return {"status":"ok"}
 def db():
  c=sqlite3.connect(DATA/'studies.db'); c.row_factory=sqlite3.Row; return c
 with db() as c:
@@ -50,6 +54,7 @@ def create(kind:str=Form(...),organ:str=Form('элэг'),file:UploadFile=File(..
 def detail(i:str): return get(i)
 @app.get('/api/studies/{i}/image/{name}')
 def image(i:str,name:str):
+ if name not in ('original','result'): raise HTTPException(404)
  r=get(i); p=DATA/i/(r['source'] if name=='original' else 'result.png')
  if not p.is_file(): raise HTTPException(404)
  return FileResponse(p)

@@ -9,3 +9,5 @@ __pycache__/
 .ipynb_checkpoints/
 kaggle.json
 .env
+
+*.zip
