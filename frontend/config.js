@@ -1,1 +1,1 @@
-window.MEDSEG_API = "https://YOUR-SPACE.hf.space";
+window.MEDSEG_API = "https://medsegassist-backend.onrender.com";
