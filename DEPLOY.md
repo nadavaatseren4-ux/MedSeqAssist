@@ -1,9 +1,7 @@
-# Deployment (research demo only)
-1. Create a Hugging Face Docker Space (blank Docker template). Upload root files including Dockerfile, app.py, inference.py, requirements.txt, static/, results/names.json and sample JPGs. Keep the Space README YAML metadata (sdk: docker, app_port: 7860). Do not upload patient data or secrets.
-2. In Space Settings add variable MEDSEG_ORIGINS=https://med-seq-assist.vercel.app (replace with actual Vercel origin; comma-separated origins supported). Optional MEDSEG_DATA=/data/studies only if persistent storage is mounted. Otherwise SQLite and uploads are ephemeral.
-3. Check https://YOUR-SPACE.hf.space/api/health. This checks API only, not models.
-4. Set frontend/config.js MEDSEG_API to the actual Space URL. Push changed files to GitHub.
-5. Vercel project Settings: Root Directory=frontend, Framework=Other, no build/install command, output directory=.; redeploy. Use actual Vercel URL in Space CORS setting.
-6. Test X-ray, MRI, ultrasound samples and a de-identified CT NIfTI, review, approve/reject, print PDF. CT CPU may be slow or exceed RAM; model downloads need internet. Free Spaces may sleep or lose files on restart. No GenAI service is included in original source.
+# Local and cloud setup
 
-Public demo has no user authentication or per-user data isolation. Anyone with API access can view or change demo studies. Do not use real patient data or clinical decisions. PDF is browser Print / Save as PDF. Cloud build and real inference have not been tested here.
+This application is a research prototype. Do not upload identifiable patient data. Install Python 3.11, then run `START.bat` on Windows or start Uvicorn with `python -m uvicorn app:app --host 127.0.0.1 --port 8000`. The first run installs the packages in `requirements.txt`. Set `MEDSEG_DOCTOR_PASSWORD` before the first start to create or reset the full access doctor account; on Windows, use `START_DOCTOR.ps1`.
+
+Completed cases appear independently in the Reports section. Each report has a direct PDF download. CT accepts NIfTI and currently analyzes one selected slice. X-ray, MRI and ultrasound accept PNG, JPG, BMP, TIFF, WebP, or single-frame DICOM. These file formats do not expand the AI models' training scope: the available models are research models for specific modalities and are not clinically validated.
+
+Docker: build `docker build -t medsegassist .` and run with persistent storage for `/data`, plus a doctor password. Use HTTPS and set `MEDSEG_SECURE_COOKIE=1` behind a trusted reverse proxy. Single worker only. No public deployment has been provisioned or verified. Model downloads, hardware requirements, and cloud-host limits depend on the selected host.

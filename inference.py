@@ -1,4 +1,4 @@
-import os, json, subprocess, tempfile, urllib.request
+import os, json, subprocess, tempfile, urllib.request, shutil, sys
 import cv2, numpy as np, torch, matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt, nibabel as nib, segmentation_models_pytorch as smp
@@ -10,8 +10,9 @@ URL = 'https://github.com/medsegassist/medsegassist-ml/releases/download/v1.0-mo
 NAMES = json.load(open(os.path.join(HERE, 'results', 'names.json'), encoding='utf8'))
 S = 256
 _cache = {}
+DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-ORGAN_COLORS = ['#2f6bff', '#a05cff', '#ff4d4d', '#2fc2ff', '#ff7ad9', '#8f9bff']
+ORGAN_COLORS = ['#f5a623', '#2ac17b', '#377dff', '#8b5cf6', '#17c9d4', '#f472b6', '#a3e635', '#fb7185', '#22c55e', '#60a5fa', '#e879f9', '#14b8a6', '#facc15', '#f97316', '#818cf8', '#84cc16', '#06b6d4', '#c084fc', '#4ade80', '#fda4af', '#38bdf8', '#eab308', '#34d399', '#fb923c', '#a78bfa']
 FIND_COLORS = ['#ffd23f', '#3ddc5a', '#3fe0e8', '#ff9f1c', '#b8f23f', '#ff5fa2', '#ffe9a8', '#5cf2c4', '#f2a65a', '#7cc7ff', '#e070ff', '#ff7b5c', '#c8ff7a']
 BG = '#0d1526'
 
@@ -109,7 +110,7 @@ def render(img, organs, lab, prob, labels, path, title, attach={}):
     for f in fs:
         busy |= cv2.dilate(f['mask'].astype(np.uint8), np.ones((k, k), np.uint8)) > 0
     for o in organs:
-        fill(ax, o['mask'], o['color'], .1)
+        fill(ax, o['mask'], o['color'], o.get('alpha', .1))
         glow(ax, o['mask'], o['color'], 1.2)
     for f in fs:
         if f['attached']:
@@ -118,12 +119,15 @@ def render(img, organs, lab, prob, labels, path, title, attach={}):
         fill(ax, f['mask'], c, .35)
         glow(ax, f['mask'], c, 1.2)
     items = []
+    labelled_organs = set(sorted(range(len(organs)), key=lambda j: -organs[j]['mask'].sum())[:8])
     for j, o in enumerate(organs):
         att = [f for f in fs if f['attached'] and attach.get(f['k']) == j]
         if att:
-            text = o['mn'] + ''.join(f"\n{f['mn']}\nмагадлал: {f['score']:.2f}" for f in att)
+            text = o['mn'] + ''.join(f"\n{f['mn']}\nзагварын оноо: {f['score']:.2f}" for f in att)
             ax.text(*inside(o['mask']), text, ha='center', va='center', fontsize=10, color='white', linespacing=1.3,
                     bbox=dict(boxstyle='square,pad=0.4', fc='black', ec=o['color'], lw=1, alpha=.6))
+            continue
+        if j not in labelled_organs:
             continue
         m = o['mask'] & ~busy
         xy = inside(m) if m.sum() > 50 else inside(o['mask'])
@@ -131,7 +135,7 @@ def render(img, organs, lab, prob, labels, path, title, attach={}):
             items.append((xy, o['mn'], o['color'], 9))
     for f in fs:
         if not f['attached']:
-            items.append((inside(f['mask']), f"{f['mn']}\n{f['where']}\nмагадлал: {f['score']:.2f}",
+            items.append((inside(f['mask']), f"{f['mn']}\n{f['where']}\nзагварын оноо: {f['score']:.2f}",
                           FIND_COLORS[(f['k'] - 1) % len(FIND_COLORS)], 10))
     sides = {0: [], 1: []}
     for it in items:
@@ -159,6 +163,23 @@ def render(img, organs, lab, prob, labels, path, title, attach={}):
 
     fig.savefig(path, dpi=110, facecolor=BG)
     plt.close(fig)
+    folder = os.path.dirname(os.path.abspath(path))
+    source = np.clip(img, 0, 255).astype(np.uint8)
+    gray_rgb = np.repeat(source[..., None], 3, axis=2)
+    organ_rgb = np.zeros((H, W, 3), dtype=np.uint8)
+    lesion_rgb = np.zeros((H, W, 3), dtype=np.uint8)
+    for o in organs:
+        organ_rgb[o['mask']] = (np.asarray(to_rgb(o['color'])) * 255).astype(np.uint8)
+    for f in fs:
+        lesion_rgb[f['mask']] = (np.asarray(to_rgb(FIND_COLORS[(f['k'] - 1) % len(FIND_COLORS)])) * 255).astype(np.uint8)
+    blended = (gray_rgb.astype(np.float32) * .64 + organ_rgb.astype(np.float32) * .36).clip(0, 255).astype(np.uint8)
+    lesion_pixels = lesion_rgb.any(axis=2)
+    blended[lesion_pixels] = (gray_rgb[lesion_pixels].astype(np.float32) * .5 +
+                              lesion_rgb[lesion_pixels].astype(np.float32) * .5).clip(0, 255).astype(np.uint8)
+    cv2.imwrite(os.path.join(folder, 'viewer_original.png'), source)
+    cv2.imwrite(os.path.join(folder, 'organ_mask.png'), cv2.cvtColor(organ_rgb, cv2.COLOR_RGB2BGR))
+    cv2.imwrite(os.path.join(folder, 'lesion_mask.png'), cv2.cvtColor(lesion_rgb, cv2.COLOR_RGB2BGR))
+    cv2.imwrite(os.path.join(folder, 'overlay.png'), cv2.cvtColor(blended, cv2.COLOR_RGB2BGR))
     return [{k: v for k, v in f.items() if k not in ('mask', 'k', 'attached')} for f in fs]
 
 
@@ -199,10 +220,13 @@ def model(name):
         f = os.path.join(MODELS, f'unet_{name}_mc_guided.pt')
         if not os.path.exists(f):
             os.makedirs(MODELS, exist_ok=True)
-            urllib.request.urlretrieve(URL + os.path.basename(f), f)
+            urllib.request.urlretrieve(URL + os.path.basename(f), f + ".part")
+            os.replace(f + ".part", f)
         m = smp.Unet('resnet34', encoder_weights=None, in_channels=2, classes=len(NAMES[name]) + 1)
-        m.load_state_dict(torch.load(f, map_location='cpu'))
-        _cache[name] = m.eval()
+        m.load_state_dict(torch.load(f, map_location='cpu', weights_only=True))
+        if len(_cache) >= 2:
+            _cache.pop(next(iter(_cache)))
+        _cache[name] = m.to(DEVICE).eval()
     return _cache[name]
 
 
@@ -212,8 +236,8 @@ def load_all():
 
 
 def predict(m, x, o, size):
-    t = torch.tensor(np.stack([x / 255, o])[None], dtype=torch.float32)
-    with torch.no_grad():
+    t = torch.tensor(np.stack([x / 255, o])[None], dtype=torch.float32, device=DEVICE)
+    with torch.inference_mode():
         p = torch.nn.functional.interpolate(m(t).softmax(1), size, mode='bilinear')[0].numpy()
     return p.argmax(0), p
 
@@ -238,15 +262,35 @@ def biggest(m):
 
 
 def read2d(path):
-    img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
-    if img is None:
-        raise ValueError('Зургийг уншиж чадсангүй. PNG эсвэл JPG файл оруулна уу')
-    if img.ndim == 3 and cv2.cvtColor(img[..., :3].astype(np.uint8), cv2.COLOR_BGR2HSV)[..., 1].mean() > 40:
-        raise ValueError('Өнгөт зураг байна. Эмнэлгийн саарал зураг оруулна уу')
-    img = img if img.ndim == 2 else cv2.cvtColor(img[..., :3], cv2.COLOR_BGR2GRAY)
-    img = img.astype(np.float32)
-    return (255 * (img - img.min()) / max(img.max() - img.min(), 1)).astype(np.uint8)
-
+    if path.lower().endswith('.dcm'):
+        import pydicom
+        ds = pydicom.dcmread(path)
+        img = np.asarray(ds.pixel_array)
+        if img.ndim > 2:
+            img = img[img.shape[0] // 2]
+        img = img.astype(np.float32) * float(getattr(ds, 'RescaleSlope', 1)) + float(getattr(ds, 'RescaleIntercept', 0))
+        center, width = getattr(ds, 'WindowCenter', None), getattr(ds, 'WindowWidth', None)
+        if center is not None and width is not None:
+            center = float(center[0] if isinstance(center, (list, tuple)) else center)
+            width = max(float(width[0] if isinstance(width, (list, tuple)) else width), 1)
+            low, high = center - width / 2, center + width / 2
+        else:
+            low, high = np.percentile(img, (1, 99))
+        img = np.clip((img - low) / max(high - low, 1) * 255, 0, 255).astype(np.uint8)
+        if getattr(ds, 'PhotometricInterpretation', '') == 'MONOCHROME1':
+            img = 255 - img
+        return img
+    from PIL import Image, ImageOps
+    try:
+        with Image.open(path) as source:
+            source = ImageOps.exif_transpose(source)
+            if getattr(source, 'n_frames', 1) > 1:
+                source.seek(source.n_frames // 2)
+            img = np.asarray(source.convert('L')).astype(np.float32)
+    except Exception as exc:
+        raise ValueError('Image could not be read. Supported formats: PNG, JPG, BMP, TIFF, WebP, DICOM.') from exc
+    low, high = float(img.min()), float(img.max())
+    return (255 * (img - low) / max(high - low, 1)).astype(np.uint8)
 
 def xray_organs(img):
     if 'pspnet' not in _cache:
@@ -273,57 +317,95 @@ def check(m, lo, hi, text):
         raise ValueError(text)
 
 
-def analyze(path, kind, organ='элэг', out='result.png'):
+def analyze(path, kind, organ='элэг', out='result.png', progress=None):
+    progress = progress or (lambda _message: None)
     if kind not in ('xray', 'ct', 'mri', 'us'):
         raise ValueError('Төрөл нь xray, ct, mri, us-ийн аль нэг байна')
     if kind == 'xray':
+        progress('Рентген зургийг уншиж, чиглүүлэгч маск бэлтгэж байна')
         img = read2d(path)
         H, W = img.shape
         org = xray_organs(img)
         check(np.isin(org, (1, 2)), 0.08, 0.7, 'Уушги олдсонгүй. Цээжний урд талын рентген зураг оруулна уу')
+        progress('Рентген AI загварыг ажиллуулж байна')
         m = model('xray')
         lab, p = predict(m, gray(img), small(org > 0), (H, W))
         organs = [{'mask': org == 1, 'mn': 'Баруун уушги', 'en': ''}, {'mask': org == 2, 'mn': 'Зүүн уушги', 'en': ''},
                   {'mask': org == 3, 'mn': 'Зүрх', 'en': ''}]
         return render(img, organs, lab, p, [(MN[n], n) for n in NAMES['xray']], out, 'Цээжний рентген', {NAMES['xray'].index('Cardiomegaly') + 1: 2})
     elif kind == 'mri':
+        progress('MRI зургийг уншиж, тархины бүсийг ялгаж байна')
         img = read2d(path)
         brain = biggest(cv2.GaussianBlur(img, (5, 5), 0) > 15)
         check(brain, 0.1, 0.9, 'Тархи олдсонгүй. Хар дэвсгэртэй тархины MRI зүсэлт оруулна уу')
+        progress('MRI AI загварыг ажиллуулж байна')
         m = model('mri')
         lab, p = predict(m, gray(img), small(brain), img.shape)
         labels = [('Хаван', ''), ('Идэвхгүй хавдар', ''), ('Идэвхтэй хавдар', '')]
         return render(img, [{'mask': brain, 'mn': 'Тархи', 'en': '', 'parts': ['урд', 'дунд', 'хойд']}], lab, p, labels, out, 'Тархины соронзон резонанс')
     elif kind == 'us':
+        progress('Хэт авианы зургийг уншиж байна')
         img = read2d(path)
         fan = biggest(cv2.GaussianBlur(img, (15, 15), 0) > 10)
         check(fan, 0.1, 0.95, 'Сканы талбай олдсонгүй. Хэт авианы зураг оруулна уу')
+        progress('Хэт авианы AI загварыг ажиллуулж байна')
         m = model('us')
         lab, p = predict(m, gray(img), small(fan), img.shape)
         lab = merge(lab, p)
         return render(img, [{'mask': fan, 'mn': 'Сканы талбай', 'en': ''}], lab, p, [('Хоргүй хавдар', ''), ('Хортой хавдар', '')], out, 'Хэт авиан шинжилгээ')
     elif kind == 'ct':
+        progress('CT эзлэхүүнээс эрхтний чиглүүлэгч маск үүсгэж байна')
         if not path.endswith(('.nii', '.nii.gz')):
             raise ValueError('CT-г .nii эсвэл .nii.gz файлаар оруулна уу')
         seg = os.path.join(tempfile.mkdtemp(), 'ts.nii.gz')
-        subprocess.run(['TotalSegmentator', '-i', path, '-o', seg, '--ml', '--fast'], check=True)
+        executable = shutil.which('TotalSegmentator')
+        bundled = os.path.join(os.path.dirname(sys.executable), 'TotalSegmentator.exe')
+        if os.path.exists(bundled):
+            executable = bundled
+        if not executable:
+            raise RuntimeError('TotalSegmentator executable not found.')
+        roi_subset = [
+            'spleen', 'kidney_right', 'kidney_left', 'gallbladder', 'liver',
+            'stomach', 'pancreas', 'adrenal_gland_right', 'adrenal_gland_left',
+            'lung_upper_lobe_left', 'lung_lower_lobe_left', 'lung_upper_lobe_right',
+            'lung_middle_lobe_right', 'lung_lower_lobe_right', 'esophagus',
+            'trachea', 'thyroid_gland', 'small_bowel', 'duodenum', 'colon',
+            'urinary_bladder', 'prostate', 'heart', 'aorta', 'brain', 'skull',
+        ]
+        subprocess.run([
+            executable, '-i', path, '-o', seg, '--fast', '--roi_subset',
+            *roi_subset, '--ml',
+        ], check=True)
+        progress('CT дүрсний зүслэгүүдийг уншиж байна')
         vol = nib.as_closest_canonical(nib.load(path)).get_fdata()
         ts = np.round(nib.as_closest_canonical(nib.load(seg)).get_fdata()).astype(int)
-        ids = ЭРХТНҮҮД[organ]
-        area = np.isin(ts, ids).sum((0, 1))
-        if area.max() == 0:
-            raise ValueError('Энэ зураг дээр сонгосон эрхтэн олдсонгүй')
-        z = int(area.argmax())
+        organ_areas = [np.isin(ts, oids).sum((0, 1)) for oids, _, _ in CT_ORGANS]
+        min_area = max(24, int(0.0005 * ts.shape[0] * ts.shape[1]))
+        visible = np.stack([areas > min_area for areas in organ_areas], axis=0)
+        visible_count = visible.sum(0)
+        total_area = np.stack(organ_areas, axis=0).sum(0)
+        if visible_count.max() == 0:
+            raise ValueError('No segmented organs were found in this CT volume.')
+        z = int(np.argmax(visible_count * (int(total_area.max()) + 1) + total_area))
+        all_ids = tuple(sorted({value for oids, _, _ in CT_ORGANS for value in oids}))
+        progress('CT AI загварыг ажиллуулж байна')
         m = model('ct')
         sl = (np.clip((vol[:, :, z] + 200) / 500, 0, 1) * 255).astype(np.uint8)
-        lab, p = predict(m, gray(sl), small(np.isin(ts[:, :, z], ids)), sl.shape)
+        lab, p = predict(m, gray(sl), small(np.isin(ts[:, :, z], all_ids)), sl.shape)
         lab = merge(lab, p)
         rot = lambda a: np.ascontiguousarray(np.flip(np.rot90(a, axes=(-2, -1)), -1))
         organs = []
         for oids, mn, en in CT_ORGANS:
             mk = rot(np.isin(ts[:, :, z], oids))
-            main = bool(set(oids) & set(ids))
-            if mk.sum() > 0.003 * mk.size or main and mk.any():
-                organs.append({'mask': mk, 'mn': mn, 'en': en, 'main': main, 'parts': ['урд', 'дунд', 'хойд']})
-        organs = sorted(organs, key=lambda o: (not o['main'], -o['mask'].sum()))[:6]
-        return render(rot(sl), organs, rot(lab), rot(p), [MN[n] for n in NAMES['ct']], out, 'Компьютер томограф')
+            if mk.sum() > max(12, 0.00005 * mk.size):
+                organs.append({'mask': mk, 'mn': mn, 'en': en, 'alpha': .27,
+                               'parts': ['урд', 'дунд', 'хойд']})
+        if not organs:
+            raise ValueError('Энэ CT зүслэгт сегментчилсэн эрхтэн олдсонгүй.')
+        findings_out = render(rot(sl), organs, rot(lab), rot(p), [MN[n] for n in NAMES['ct']], out, 'Компьютер томограф')
+        with open(os.path.join(os.path.dirname(out), 'organs.json'), 'w', encoding='utf8') as f:
+            json.dump([{'mn': o['mn'], 'en': o['en'], 'color': o['color'],
+                        'area_px': int(o['mask'].sum()),
+                        'area_pct': round(100 * float(o['mask'].sum()) / o['mask'].size, 2)}
+                       for o in organs], f, ensure_ascii=False)
+        return findings_out

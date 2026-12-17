@@ -3,11 +3,8 @@
 *.npz
 *.nii
 *.nii.gz
-.venv/
 data/
 __pycache__/
 .ipynb_checkpoints/
 kaggle.json
 .env
-
-*.zip

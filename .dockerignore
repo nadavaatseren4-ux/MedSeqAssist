@@ -1,9 +1,4 @@
-.git
 .venv
-__pycache__
+.git
 data
-models
-notebooks
-*.ipynb
-frontend
-.env
+__pycache__

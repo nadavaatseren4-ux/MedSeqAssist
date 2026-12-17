@@ -1,0 +1,9 @@
+MedSegAssist local edition
+
+1. Install Python 3.11.
+2. Run START.bat. It installs the required packages and starts the local server.
+3. Open http://127.0.0.1:8000 and register a user. Set up the administrator with START_ADMIN.ps1.
+4. Upload a de-identified research image. CT accepts NIfTI. X-ray, MRI, and ultrasound accept PNG, JPG, BMP, TIFF, WebP, or a single-frame DICOM image.
+5. Each completed case has its own report page and downloadable PDF.
+
+The segmentation models are research prototypes trained for specific image types. Accepting an image file does not mean every image type is clinically supported. CT currently analyzes a selected slice, not a full 3D series. Use de-identified images only; the software is not clinically validated.

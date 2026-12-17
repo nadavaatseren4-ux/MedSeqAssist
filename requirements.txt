@@ -11,3 +11,6 @@ torchxrayvision
 fastapi
 uvicorn
 python-multipart
+pillow
+pydicom
+reportlab
