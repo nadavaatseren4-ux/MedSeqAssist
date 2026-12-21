@@ -20,6 +20,18 @@ def digest(password, salt):
 
 def install(app, db):
     login_failures = {}
+    guest_attempts = []
+    # Production frontend shares a host-only session cookie through the Vercel rewrite.
+    public_origin = 'https://med-seq-assist-sz5f-eta.vercel.app'
+
+    def session_cookie(response, req, token, max_age):
+        secure = (os.getenv('MEDSEG_SECURE_COOKIE') == '1'
+                  or req.url.scheme == 'https'
+                  or req.headers.get('origin') == public_origin)
+        response.set_cookie('medseg_session', token, httponly=True,
+                            samesite='lax', secure=secure, max_age=max_age, path='/')
+        return response
+
 
     # Database tables
     with db() as c:
@@ -142,6 +154,7 @@ def install(app, db):
         public_routes = (
             '/api/login',
             '/api/register',
+            '/api/guest',
             '/api/health'
         )
 
@@ -203,9 +216,7 @@ def install(app, db):
                 if x.strip()
             ]
 
-            allowed.append(
-                str(req.base_url).rstrip('/')
-            )
+            allowed.extend((str(req.base_url).rstrip('/'), public_origin))
 
             if req.headers['origin'] not in allowed:
                 return JSONResponse(
@@ -213,7 +224,34 @@ def install(app, db):
                     status_code=403
                 )
 
-        return await call_next(req)
+        response = await call_next(req)
+        if p.startswith('/api/'):
+            response.headers['Cache-Control'] = 'private, no-store'
+        return response
+
+    @app.post('/api/guest')
+    def guest(req: Request):
+        # Reuse the current session if present; never promote a visitor to doctor.
+        if req.state.user:
+            return {'ok': True, **req.state.user}
+        now = int(time.time())
+        guest_attempts[:] = [stamp for stamp in guest_attempts if now - stamp < 60]
+        if len(guest_attempts) >= 30:
+            raise HTTPException(429, 'Зочны хүсэлт их байна. Түр хүлээнэ үү.')
+        guest_attempts.append(now)
+        name = 'guest_' + secrets.token_hex(12)
+        token = secrets.token_urlsafe(32)
+        salt = secrets.token_hex(16)
+        # No public password; the guest can only use this short-lived session.
+        with db() as c:
+            c.execute('DELETE FROM sessions WHERE expires <= ?', (now,))
+            if c.execute("SELECT COUNT(*) FROM sessions s JOIN users u ON s.name=u.name WHERE u.role='guest'").fetchone()[0] >= 80:
+                raise HTTPException(429, 'Зочны идэвхтэй хандалтын хязгаар хүрсэн. Түр хүлээнэ үү.')
+            c.execute("INSERT INTO users(name,salt,digest,role) VALUES(?,?,?,?)",
+                      (name, salt, digest(secrets.token_urlsafe(32), salt), 'guest'))
+            c.execute("INSERT INTO sessions(token,name,expires) VALUES(?,?,?)",
+                      (hashlib.sha256(token.encode()).hexdigest(), name, now + 7200))
+        return session_cookie(JSONResponse({'ok': True, 'name': name, 'role': 'guest'}), req, token, 7200)
 
     # Register
     @app.post('/api/register')
@@ -291,6 +329,7 @@ def install(app, db):
 
             if (
                 not r
+                or r['role'] == 'guest'
                 or len(password) > 128
                 or not hmac.compare_digest(
                     r['digest'],
@@ -332,15 +371,7 @@ def install(app, db):
             'role': r['role']
         })
 
-        response.set_cookie(
-            key='medseg_session',
-            value=token,
-            httponly=True,
-            samesite='lax',
-            secure=os.getenv('MEDSEG_SECURE_COOKIE') == '1',
-            max_age=28800,
-            path='/'
-        )
+        session_cookie(response, req, token, 28800)
 
         print(f'[LOGIN SUCCESS] {name} ({r["role"]})')
 
@@ -350,6 +381,8 @@ def install(app, db):
     def change_password(req: Request, current_password: str = Form(...),
                         new_password: str = Form(...)):
         user = req.state.user
+        if user['role'] == 'guest':
+            raise HTTPException(403, 'Зочны бүртгэлд нууц үг байхгүй.')
         if not 6 <= len(new_password) <= 128:
             raise HTTPException(400, 'Шинэ нууц үг 6–128 тэмдэгт байна.')
         with db() as c:
@@ -451,7 +484,7 @@ def install(app, db):
         name: str = Form(...),
         role: str = Form(...)
     ):
-        if name == 'doctor' or (name == req.state.user['name'] and role != 'doctor') or role not in ('user', 'doctor'):
+        if name.startswith('guest_') or name == 'doctor' or (name == req.state.user['name'] and role != 'doctor') or role not in ('user', 'doctor'):
             raise HTTPException(
                 400,
                 'Хэрэглэгчийн эрх буруу'
@@ -475,3 +508,4 @@ def install(app, db):
             'ok': True,
             'message': 'Хэрэглэгчийн эрх шинэчлэгдлээ'
         }
+

@@ -1,4 +1,4 @@
-import os, json, subprocess, tempfile, urllib.request, shutil, sys
+import os, json, subprocess, tempfile, urllib.request, shutil, sys, hashlib, gc
 import cv2, numpy as np, torch, matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt, nibabel as nib, segmentation_models_pytorch as smp
@@ -6,7 +6,7 @@ from matplotlib.colors import to_rgb
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODELS = os.environ.get('MEDSEG_MODELS', os.path.join(HERE, 'models'))
-URL = 'https://github.com/medsegassist/medsegassist-ml/releases/download/v1.0-models/'
+URL = 'https://media.githubusercontent.com/media/nadavaatseren4-ux/MedSeqAssist/main/models/'
 NAMES = json.load(open(os.path.join(HERE, 'results', 'names.json'), encoding='utf8'))
 S = 256
 _cache = {}
@@ -219,15 +219,50 @@ def small(m):
 def model(name):
     if name not in _cache:
         f = os.path.join(MODELS, f'unet_{name}_mc_guided.pt')
-        if not os.path.exists(f):
+        # Git LFS checkouts may contain a 130-byte metadata pointer, not weights.
+        # Fail clearly rather than attempting unsafe loads or silently using a different model.
+        if not os.path.isfile(f) or os.path.getsize(f) < 1024 * 1024:
+            expected_hash = None
+            expected_size = None
+            if os.path.isfile(f):
+                with open(f, 'r', encoding='ascii') as pointer:
+                    meta = pointer.read(512)
+                if not meta.startswith('version https://git-lfs.github.com/spec/v1'):
+                    raise RuntimeError('ML model file is invalid: ' + os.path.basename(f))
+                for line in meta.splitlines():
+                    if line.startswith('oid sha256:'):
+                        expected_hash = line.split(':', 1)[1].strip()
+                    elif line.startswith('size '):
+                        expected_size = int(line.split()[1])
+            if not expected_hash or not expected_size:
+                raise RuntimeError('ML model weights are missing. Run git lfs pull in the source repository.')
             os.makedirs(MODELS, exist_ok=True)
-            urllib.request.urlretrieve(URL + os.path.basename(f), f + ".part")
-            os.replace(f + ".part", f)
+            part = f + '.part'
+            try:
+                with urllib.request.urlopen(URL + os.path.basename(f), timeout=60) as source, open(part, 'wb') as target:
+                    digest = hashlib.sha256()
+                    size = 0
+                    while chunk := source.read(1024 * 1024):
+                        size += len(chunk)
+                        if size > expected_size:
+                            raise RuntimeError('Model download size is invalid.')
+                        digest.update(chunk)
+                        target.write(chunk)
+                if size != expected_size or digest.hexdigest() != expected_hash:
+                    raise RuntimeError('ML weights failed the Git LFS integrity check.')
+                os.replace(part, f)
+            finally:
+                if os.path.exists(part):
+                    os.remove(part)
+        # Evict earlier networks before loading weights to reduce peak memory.
+        _cache.clear()
+        gc.collect()
         m = smp.Unet('resnet34', encoder_weights=None, in_channels=2, classes=len(NAMES[name]) + 1)
-        m.load_state_dict(torch.load(f, map_location='cpu', weights_only=True))
-        if len(_cache) >= 2:
-            _cache.pop(next(iter(_cache)))
+        weights = torch.load(f, map_location='cpu', weights_only=True)
+        m.load_state_dict(weights)
+        del weights
         _cache[name] = m.to(DEVICE).eval()
+        gc.collect()
     return _cache[name]
 
 
@@ -239,7 +274,7 @@ def load_all():
 def predict(m, x, o, size):
     t = torch.tensor(np.stack([x / 255, o])[None], dtype=torch.float32, device=DEVICE)
     with torch.inference_mode():
-        p = torch.nn.functional.interpolate(m(t).softmax(1), size, mode='bilinear')[0].numpy()
+        p = torch.nn.functional.interpolate(m(t).softmax(1), size, mode='bilinear')[0].cpu().numpy()
     return p.argmax(0), p
 
 
@@ -378,8 +413,8 @@ def analyze(path, kind, organ='элэг', out='result.png', progress=None):
             *roi_subset, '--ml',
         ], check=True)
         progress('CT дүрсний зүслэгүүдийг уншиж байна')
-        vol = nib.as_closest_canonical(nib.load(path)).get_fdata()
-        ts = np.round(nib.as_closest_canonical(nib.load(seg)).get_fdata()).astype(int)
+        vol = nib.as_closest_canonical(nib.load(path)).get_fdata(dtype=np.float32)
+        ts = np.round(nib.as_closest_canonical(nib.load(seg)).get_fdata(dtype=np.float32)).astype(np.int16)
         organ_areas = [np.isin(ts, oids).sum((0, 1)) for oids, _, _ in CT_ORGANS]
         min_area = max(24, int(0.0005 * ts.shape[0] * ts.shape[1]))
         visible = np.stack([areas > min_area for areas in organ_areas], axis=0)
@@ -410,3 +445,4 @@ def analyze(path, kind, organ='элэг', out='result.png', progress=None):
                         'area_pct': round(100 * float(o['mask'].sum()) / o['mask'].size, 2)}
                        for o in organs], f, ensure_ascii=False)
         return findings_out
+

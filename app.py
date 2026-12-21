@@ -9,6 +9,7 @@ import logging
 import os
 import shutil
 import sqlite3
+import sys
 import uuid
 import urllib.error
 import urllib.request
@@ -174,7 +175,7 @@ def run(study_id):
 
 def assert_study_access(request, study_id):
     user = request.state.user
-    if user["role"] == "user":
+    if user["role"] != "doctor":
         with db() as conn:
             owned = conn.execute(
                 "SELECT 1 FROM owners WHERE study=? AND name=?", (study_id, user["name"])
@@ -188,7 +189,7 @@ def assert_study_access(request, study_id):
 def studies(request: Request):
     with db() as conn:
         ids = [row[0] for row in conn.execute("SELECT id FROM studies ORDER BY created DESC")]
-    if request.state.user["role"] == "user":
+    if request.state.user["role"] != "doctor":
         with db() as conn:
             ids = [study_id for study_id in ids if conn.execute(
                 "SELECT 1 FROM owners WHERE study=? AND name=?",
@@ -247,6 +248,15 @@ def create(request: Request, kind: str = Form(...), organ: str = Form("элэг"
     if (kind == "ct" and not is_ct_volume) or (kind != "ct" and ext not in IMAGE_EXTENSIONS):
         raise HTTPException(400, "Файлын төрөл таарахгүй байна. CT бол .nii эсвэл .nii.gz эзлэхүүн файл сонгоно. Рентген, MRI, хэт авианд PNG, JPG, BMP, TIFF, WebP эсвэл DICOM зураг сонгоно уу.")
 
+    if request.state.user["role"] == "guest":
+        with db() as conn:
+            count = conn.execute("SELECT COUNT(*) FROM owners WHERE name=?", (request.state.user["name"],)).fetchone()[0]
+            active = conn.execute("SELECT COUNT(*) FROM studies WHERE status='processing'").fetchone()[0]
+        if count >= 5:
+            raise HTTPException(429, "Зочны туршилтад 5 шинжилгээ хийх боломжтой.")
+        if active >= 3:
+            raise HTTPException(429, "Шинжилгээний дараалал дүүрсэн байна. Түр хүлээнэ үү.")
+    upload_limit = min(MAX_UPLOAD, 50 * 1024 * 1024) if request.state.user["role"] == "guest" else MAX_UPLOAD
     study_id = uuid.uuid4().hex[:10]
     folder = DATA / study_id
     folder.mkdir()
@@ -256,8 +266,8 @@ def create(request: Request, kind: str = Form(...), organ: str = Form("элэг"
         with open(folder / source, "wb") as target:
             while chunk := file.file.read(1024 * 1024):
                 size += len(chunk)
-                if size > MAX_UPLOAD:
-                    raise HTTPException(413, "Файлын дээд хэмжээ 500 MB")
+                if size > upload_limit:
+                    raise HTTPException(413, f"Файлын дээд хэмжээ {upload_limit // (1024*1024)} MB")
                 target.write(chunk)
     except Exception:
         shutil.rmtree(folder, ignore_errors=True)
@@ -634,16 +644,14 @@ def ollama_status():
 def system():
     models = Path(os.getenv("MEDSEG_MODELS", str(ROOT / "models")))
     keys = ("ct", "xray", "mri", "us")
-    weights = {key: (models / f"unet_{key}_mc_guided.pt").is_file() for key in keys}
+    weights = {key: (models / f"unet_{key}_mc_guided.pt").is_file() and (models / f"unet_{key}_mc_guided.pt").stat().st_size > 1024*1024 for key in keys}
     details = {key: {"file": f"unet_{key}_mc_guided.pt",
                      "size_bytes": (models / f"unet_{key}_mc_guided.pt").stat().st_size if weights[key] else 0,
                      "classes": len(json.loads((ROOT / "results" / "names.json").read_text(encoding="utf8"))[key])}
                for key in keys}
-    try:
-        import torch
-        device = "CUDA" if torch.cuda.is_available() else "CPU"
-    except Exception:
-        device = "CPU"
+    # The status endpoint must not load the full torch runtime on a small host.
+    torch = sys.modules.get("torch")
+    device = "CUDA" if torch is not None and torch.cuda.is_available() else "CPU"
     with db() as conn:
         selected = conn.execute("SELECT value FROM app_settings WHERE key='ollama_model'").fetchone()
     return {"weights": weights, "models": details, "device": device,
@@ -710,7 +718,7 @@ install(app, db)
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "version": "guest-v1"}
 
 
 @app.get("/features.js")
@@ -729,3 +737,4 @@ def favicon():
 
 
 app.mount("/", StaticFiles(directory=ROOT / "static", html=True), name="ui")
+
