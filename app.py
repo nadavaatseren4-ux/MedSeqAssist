@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 from pathlib import Path
 import csv
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -16,6 +17,8 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 import genai
+
+logger = logging.getLogger("medsegassist")
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.getenv("MEDSEG_DATA", str(ROOT / "data")))
@@ -121,6 +124,26 @@ def create_report(study, findings):
     )
 
 
+def create_ai_summary(study, findings):
+    kind_names = {"xray": "рентген", "ct": "CT", "mri": "MRI", "us": "хэт авиан"}
+    kind = kind_names.get(study["kind"], study["kind"].upper())
+    if findings:
+        areas = "; ".join(
+            f"{item.get('mn', 'Тодорхойгүй')}"
+            + (f" ({item.get('where', 'байршил тодорхойгүй')})" if item.get("where") else "")
+            for item in findings
+        )
+        return (
+            f"{kind} дүрсийн AI сегментацийн дүгнэлт: {areas} илэрсэн байна. "
+            "Эдгээр бүс нь загварын сегментацийн үр дүн бөгөөд оношийн баталгаа биш; "
+            "байршил, хэмжээ, давхарлахыг эмчийн тайлангаас давхар нягтална."
+        )
+    return (
+        f"{kind} дүрсийн AI сегментацийн дүгнэлт: энэ оролтонд загвар тэмдэглэсэн тодорхой бүс илрээгүй. "
+        "Энэ нь эмгэг отсутствгүй гэсэн үг биш; эцсийн тайлбарыг эмч гаргана."
+    )
+
+
 def selected_ollama_model():
     with db() as conn:
         row = conn.execute("SELECT value FROM app_settings WHERE key='ollama_model'").fetchone()
@@ -141,6 +164,7 @@ def run(study_id):
         update(
             study_id, status="review", findings=json.dumps(findings, ensure_ascii=False),
             report=create_report(study, findings), error="",
+            genai_summary=create_ai_summary(study, findings),
             duration_ms=int((datetime.now().timestamp() - started) * 1000),
             progress="Шинжилгээ дууслаа",
         )
@@ -254,7 +278,12 @@ def create(request: Request, kind: str = Form(...), organ: str = Form("элэг"
 
 @app.get("/api/studies/{study_id}")
 def detail(study_id: str, request: Request):
-    return assert_study_access(request, study_id)
+    study = assert_study_access(request, study_id)
+    if study["status"] != "processing" and not study.get("genai_summary"):
+        summary = create_ai_summary(study, study["findings"])
+        update(study_id, genai_summary=summary)
+        study = get(study_id)
+    return study
 
 
 @app.post("/api/studies/{study_id}/genai")
@@ -270,6 +299,7 @@ def study_genai(study_id: str, request: Request, question: str = Form(...)):
         update(study_id, genai_summary=answer)
         return {"answer": answer}
     except Exception as exc:
+        logger.exception("AI study explanation failed")
         raise HTTPException(503, "AI тайлбарын хөдөлгүүртэй холбогдох боломжгүй байна.") from exc
 
 
@@ -328,6 +358,7 @@ def chat_message(chat_id: str, request: Request, payload: dict):
     try:
         answer = genai.generate(question, context, model=selected_ollama_model())
     except Exception as exc:
+        logger.exception("AI chat explanation failed")
         raise HTTPException(503, "AI тайлбарын хөдөлгүүртэй холбогдох боломжгүй байна.") from exc
     now = local_timestamp()
     with db() as conn:
@@ -378,6 +409,7 @@ def chat_message_stream(chat_id: str, request: Request, payload: dict):
                     conn.execute("UPDATE chats SET title=? WHERE id=?", (question[:64], chat_id))
             yield "data: " + json.dumps({"done": True, "created": now}) + "\n\n"
         except Exception:
+            logger.exception("AI chat stream failed")
             yield "data: " + json.dumps({"error": "AI хариу өгөхөд алдаа гарлаа. Загварын холболтыг шалгана уу."}, ensure_ascii=False) + "\n\n"
 
     return StreamingResponse(events(), media_type="text/event-stream", headers={

@@ -9,4 +9,7 @@ __pycache__/
 kaggle.json
 .env
 
-_backup*/
+.venv/
+.vscode/
+.env
+data/

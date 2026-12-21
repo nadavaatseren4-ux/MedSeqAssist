@@ -2,6 +2,8 @@
 import json
 import os
 import re
+import time
+import urllib.error
 import urllib.request
 
 SYSTEM_PROMPT = (
@@ -162,6 +164,7 @@ def _request(question, context, model, timeout, stream):
             {"role": "user", "content": f"{language_hint}Case context (JSON):\n{context_text}\n\nQuestion:\n{question_text}"},
         ],
         "stream": stream,
+        "keep_alive": "10m",
         "options": {"temperature": 0.2, "num_predict": 512 if case_context else 192, "num_ctx": 4096 if case_context else 3072},
     }).encode("utf-8")
     req = urllib.request.Request(host + "/api/chat", data=body,
@@ -170,7 +173,32 @@ def _request(question, context, model, timeout, stream):
 
 
 def _settings(model):
-    return model or os.getenv("OLLAMA_MODEL", "qwen2.5:3b"), max(5, min(int(os.getenv("OLLAMA_TIMEOUT", "50")), 120))
+    return model or os.getenv("OLLAMA_MODEL", "qwen2.5:3b"), max(5, min(int(os.getenv("OLLAMA_TIMEOUT", "120")), 300))
+
+
+def _open_with_retry(question, context, model, timeout, stream):
+    candidates = [model]
+    if model != "qwen2.5:3b":
+        candidates.append("qwen2.5:3b")
+
+    last_error = None
+    for candidate_index, candidate in enumerate(candidates):
+        attempts = 3 if candidate_index == 0 else 2
+        for attempt in range(attempts):
+            try:
+                return _request(question, context, candidate, timeout, stream)
+            except urllib.error.HTTPError as exc:
+                last_error = exc
+                if exc.code != 503:
+                    raise
+            except (OSError, TimeoutError, urllib.error.URLError) as exc:
+                last_error = exc
+            if attempt < attempts - 1 or candidate_index < len(candidates) - 1:
+                time.sleep(1 + attempt)
+
+    if last_error:
+        raise last_error
+    raise RuntimeError("Ollama request failed.")
 
 
 def stream(question, context=None, model=None):
@@ -184,7 +212,7 @@ def stream(question, context=None, model=None):
         yield quick_answer
         return
     model, timeout = _settings(model)
-    with _request(question, context, model, timeout, True) as response:
+    with _open_with_retry(question, context, model, timeout, True) as response:
         for line in response:
             if not line.strip():
                 continue
@@ -204,7 +232,7 @@ def generate(question, context=None, model=None):
     if quick_answer:
         return quick_answer
     model, timeout = _settings(model)
-    with _request(question, context, model, timeout, False) as response:
+    with _open_with_retry(question, context, model, timeout, False) as response:
         payload = json.loads(response.read().decode("utf-8"))
     answer = str(payload.get("message", {}).get("content", "")).strip()
     if not answer:

@@ -168,8 +168,9 @@ def render(img, organs, lab, prob, labels, path, title, attach={}):
     gray_rgb = np.repeat(source[..., None], 3, axis=2)
     organ_rgb = np.zeros((H, W, 3), dtype=np.uint8)
     lesion_rgb = np.zeros((H, W, 3), dtype=np.uint8)
-    for o in organs:
-        organ_rgb[o['mask']] = (np.asarray(to_rgb(o['color'])) * 255).astype(np.uint8)
+    for j, o in enumerate(organs):
+        color = o.get('color') or ORGAN_COLORS[j % len(ORGAN_COLORS)]
+        organ_rgb[o['mask']] = (np.asarray(to_rgb(color)) * 255).astype(np.uint8)
     for f in fs:
         lesion_rgb[f['mask']] = (np.asarray(to_rgb(FIND_COLORS[(f['k'] - 1) % len(FIND_COLORS)])) * 255).astype(np.uint8)
     blended = (gray_rgb.astype(np.float32) * .64 + organ_rgb.astype(np.float32) * .36).clip(0, 255).astype(np.uint8)
