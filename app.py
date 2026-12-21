@@ -10,6 +10,8 @@ import os
 import shutil
 import sqlite3
 import sys
+import subprocess
+import time
 import uuid
 import urllib.error
 import urllib.request
@@ -27,6 +29,7 @@ DATA.mkdir(parents=True, exist_ok=True)
 app = FastAPI(title="MedSegAssist")
 pool = ThreadPoolExecutor(max_workers=1)
 MAX_UPLOAD = 500 * 1024 * 1024
+CLOUD_ONNX = bool(os.getenv("MEDSEG_ONNX_DIR"))
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".dcm"}
 LOCAL_TIMEZONE = ZoneInfo("Asia/Ulaanbaatar")
 
@@ -151,26 +154,68 @@ def selected_ollama_model():
     return row[0] if row else os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
 
 
+def run_cloud_inference(study, folder):
+    for name in ("worker_progress.json","worker_result.json"):
+        (folder/name).unlink(missing_ok=True)
+    # CPU inference happens in a fresh process. Large temporary tensors never
+    # accumulate in the persistent FastAPI server.
+    with open(folder/"worker.log","w",encoding="utf8") as log:
+        proc=subprocess.Popen([sys.executable,str(ROOT/"cloud_worker.py"),str(folder),
+                               study["source"],study["kind"],study["organ"]],
+                              stdout=log,stderr=subprocess.STDOUT)
+        deadline=time.monotonic()+360
+        previous=""
+        try:
+            while proc.poll() is None:
+                if time.monotonic()>deadline:
+                    proc.kill()
+                    raise RuntimeError("Тооцооллын 6 минутын хязгаар дууслаа. Жижиг зураг ашиглана уу.")
+                progress_file=folder/"worker_progress.json"
+                if progress_file.is_file():
+                    message=json.loads(progress_file.read_text(encoding="utf8")).get("message","")
+                    if message and message!=previous:
+                        update(study["id"],progress=message)
+                        previous=message
+                time.sleep(1)
+        finally:
+            if proc.poll() is None: proc.kill()
+            proc.wait()
+    result=folder/"worker_result.json"
+    if not result.is_file():
+        raise RuntimeError("Тооцооллын процесс тасарлаа. Үнэгүй серверийн санах ой эсвэл хугацааны хязгаар хүрсэн байж болно.")
+    payload=json.loads(result.read_text(encoding="utf8"))
+    if proc.returncode or "error" in payload:
+        raise RuntimeError(payload.get("error","Тооцоолол амжилтгүй боллоо."))
+    if not all((folder/file).is_file() for file in ("result.png","overlay.png","viewer_original.png","lesion_mask.png","organ_mask.png")):
+        raise RuntimeError("Загварын үр дүнгийн файл бүрэн үүсээгүй байна.")
+    return payload["findings"]
+
+
 def run(study_id):
     try:
-        import inference
-        study = get(study_id)
-        started = datetime.now().timestamp()
-        update(study_id, progress="Эмнэлгийн дүрсийг урьдчилан боловсруулж байна")
-        findings = inference.analyze(
-            str(DATA / study_id / study["source"]), study["kind"], study["organ"],
-            str(DATA / study_id / "result.png"),
-            progress=lambda message: update(study_id, progress=message),
-        )
-        update(
-            study_id, status="review", findings=json.dumps(findings, ensure_ascii=False),
-            report=create_report(study, findings), error="",
-            genai_summary=create_ai_summary(study, findings),
-            duration_ms=int((datetime.now().timestamp() - started) * 1000),
-            progress="Шинжилгээ дууслаа",
-        )
+        study=get(study_id)
+        started=datetime.now().timestamp()
+        update(study_id,progress="Эмнэлгийн дүрсийг урьдчилан боловсруулж байна")
+        folder=DATA/study_id
+        if CLOUD_ONNX:
+            findings=run_cloud_inference(study,folder)
+        else:
+            import inference
+            guide=next((p for p in (folder/"guide.nii.gz",folder/"guide.nii",folder/"guide.png") if p.is_file()),None)
+            findings=inference.analyze(str(folder/study["source"]),study["kind"],study["organ"],str(folder/"result.png"),
+                progress=lambda message:update(study_id,progress=message),guide_path=str(guide) if guide else None)
+        report=create_report(study,findings)
+        if CLOUD_ONNX:
+            report += " Тооцоолол: сургасан U-Net/ResNet34 жинг хадгалсан, баталгаажуулсан FP32 ONNX загвар. Онлайн дүрсийн харагдац 1024 пиксел хүртэл."
+            if study["kind"]=="ct":
+                report += " CT эрхтний чиглүүлэгч маскийг хэрэглэгчийн хавсаргасан TotalSegmentator эзлэхүүнээс авсан."
+            elif study["kind"]=="xray" and (folder/"guide.png").exists():
+                report += " Рентген эрхтний чиглүүлэгч маскийг хэрэглэгч хавсаргасан."
+        update(study_id,status="review",findings=json.dumps(findings,ensure_ascii=False),report=report,error="",
+            genai_summary=create_ai_summary(study,findings),duration_ms=int((datetime.now().timestamp()-started)*1000),progress="Шинжилгээ дууслаа")
     except Exception as exc:
-        update(study_id, status="error", error=str(exc), progress="Шинжилгээ амжилтгүй боллоо")
+        logger.exception("Inference failed for %s",study_id)
+        update(study_id,status="error",error=str(exc),progress="Шинжилгээ амжилтгүй боллоо")
 
 
 def assert_study_access(request, study_id):
@@ -239,7 +284,7 @@ def dashboard(request: Request):
 
 
 @app.post("/api/studies")
-def create(request: Request, kind: str = Form(...), organ: str = Form("элэг"), file: UploadFile = File(...)):
+def create(request: Request, kind: str = Form(...), organ: str = Form("элэг"), file: UploadFile = File(...), guide: UploadFile | None = File(None), consent: str = Form("")):
     if kind not in ("ct", "mri", "us", "xray"):
         raise HTTPException(400, "Шинжилгээний төрлийг сонгоно уу")
     name = (file.filename or "").lower()
@@ -248,6 +293,21 @@ def create(request: Request, kind: str = Form(...), organ: str = Form("элэг"
     if (kind == "ct" and not is_ct_volume) or (kind != "ct" and ext not in IMAGE_EXTENSIONS):
         raise HTTPException(400, "Файлын төрөл таарахгүй байна. CT бол .nii эсвэл .nii.gz эзлэхүүн файл сонгоно. Рентген, MRI, хэт авианд PNG, JPG, BMP, TIFF, WebP эсвэл DICOM зураг сонгоно уу.")
 
+    guide_ext=None
+    if guide and guide.filename:
+        gname=guide.filename.lower()
+        guide_ext=".nii.gz" if gname.endswith(".nii.gz") else Path(gname).suffix
+        if not ((kind=="ct" and guide_ext in (".nii",".nii.gz")) or (kind=="xray" and guide_ext==".png")):
+            raise HTTPException(400,"Маскны төрөл таарахгүй байна. CT: NIfTI; рентген: PNG.")
+    if CLOUD_ONNX:
+        if consent!="yes":
+            raise HTTPException(400,"Таних мэдээлэлгүй, ашиглах зөвшөөрөлтэй зураг гэдгийг баталгаажуулна уу.")
+        if kind=="ct" and not guide_ext:
+            raise HTTPException(400,"Онлайн CT-д TotalSegmentator эрхтний маск (.nii/.nii.gz) хамт оруулна уу.")
+        if kind=="xray" and not guide_ext:
+            manifest=json.loads((Path(os.environ["MEDSEG_ONNX_DIR"])/"manifest.json").read_text())
+            if not manifest.get("xray_guide",{}).get("stages"):
+                raise HTTPException(400,"Рентгенийн анатомийн бэлэн маск PNG хавсаргана уу.")
     if request.state.user["role"] == "guest":
         with db() as conn:
             count = conn.execute("SELECT COUNT(*) FROM owners WHERE name=?", (request.state.user["name"],)).fetchone()[0]
@@ -269,6 +329,13 @@ def create(request: Request, kind: str = Form(...), organ: str = Form("элэг"
                 if size > upload_limit:
                     raise HTTPException(413, f"Файлын дээд хэмжээ {upload_limit // (1024*1024)} MB")
                 target.write(chunk)
+        if guide_ext:
+            with open(folder/("guide"+guide_ext),"wb") as target:
+                while chunk:=guide.file.read(1024*1024):
+                    size+=len(chunk)
+                    if size>upload_limit:
+                        raise HTTPException(413,f"Зураг ба маскны нийлбэр {upload_limit//(1024*1024)} MB-аас хэтэрсэн байна.")
+                    target.write(chunk)
     except Exception:
         shutil.rmtree(folder, ignore_errors=True)
         raise
@@ -289,7 +356,7 @@ def create(request: Request, kind: str = Form(...), organ: str = Form("элэг"
 @app.get("/api/studies/{study_id}")
 def detail(study_id: str, request: Request):
     study = assert_study_access(request, study_id)
-    if study["status"] != "processing" and not study.get("genai_summary"):
+    if study["status"] in ("review","approved","rejected") and not study.get("genai_summary"):
         summary = create_ai_summary(study, study["findings"])
         update(study_id, genai_summary=summary)
         study = get(study_id)
@@ -649,6 +716,15 @@ def system():
                      "size_bytes": (models / f"unet_{key}_mc_guided.pt").stat().st_size if weights[key] else 0,
                      "classes": len(json.loads((ROOT / "results" / "names.json").read_text(encoding="utf8"))[key])}
                for key in keys}
+    manifest={}
+    if CLOUD_ONNX:
+        root=Path(os.environ["MEDSEG_ONNX_DIR"])
+        manifest=json.loads((root/"manifest.json").read_text())
+        for key in keys:
+            item=manifest.get(key,{})
+            stage_files=item.get("stages",[])
+            weights[key]=len(stage_files)==3 and all((root/f).is_file() for f in stage_files)
+            details[key].update({"runtime":"ONNX FP32","verified_export":weights[key],"checkpoint_sha256":item.get("checkpoint_sha256"),"argmax_agreement":item.get("argmax_agreement")})
     # The status endpoint must not load the full torch runtime on a small host.
     torch = sys.modules.get("torch")
     device = "CUDA" if torch is not None and torch.cuda.is_available() else "CPU"
@@ -657,7 +733,7 @@ def system():
     return {"weights": weights, "models": details, "device": device,
             "architecture": "U-Net + ResNet34", "input_size": "256 × 256",
             "ollama": ollama_status(), "ollama_model": selected[0] if selected else os.getenv("OLLAMA_MODEL", "qwen2.5:3b"),
-            "version": "1.1.0"}
+            "version": "1.2.0", "inference_runtime":"ONNX FP32" if CLOUD_ONNX else "PyTorch", "ct_requires_guide": CLOUD_ONNX, "xray_guide_ready": bool(manifest.get("xray_guide",{}).get("stages")) if CLOUD_ONNX else True}
 
 
 @app.post("/api/system/ollama-model")
@@ -718,7 +794,10 @@ install(app, db)
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "version": "guest-v2-torch-2.12.1"}
+    if CLOUD_ONNX:
+        manifest=json.loads((Path(os.environ["MEDSEG_ONNX_DIR"])/"manifest.json").read_text())
+        return {"status":"ok","version":"onnx-split-v1","models":{k:bool(manifest.get(k,{}).get("stages")) for k in ("mri","us","xray","ct")},"xray_guide":bool(manifest.get("xray_guide",{}).get("stages"))}
+    return {"status":"ok","version":"local-pytorch"}
 
 
 @app.get("/features.js")
@@ -737,4 +816,5 @@ def favicon():
 
 
 app.mount("/", StaticFiles(directory=ROOT / "static", html=True), name="ui")
+
 

@@ -1,7 +1,7 @@
 import os, json, subprocess, tempfile, urllib.request, shutil, sys, hashlib, gc
-import cv2, numpy as np, torch, matplotlib
+import cv2, numpy as np, matplotlib
 matplotlib.use('Agg')
-import matplotlib.pyplot as plt, nibabel as nib, segmentation_models_pytorch as smp
+import matplotlib.pyplot as plt, nibabel as nib
 from matplotlib.colors import to_rgb
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -10,7 +10,10 @@ URL = 'https://media.githubusercontent.com/media/nadavaatseren4-ux/MedSeqAssist/
 NAMES = json.load(open(os.path.join(HERE, 'results', 'names.json'), encoding='utf8'))
 S = 256
 _cache = {}
-DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+CLOUD_ONNX = bool(os.environ.get('MEDSEG_ONNX_DIR'))
+if not CLOUD_ONNX:
+    import torch, segmentation_models_pytorch as smp
+    DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
 ORGAN_COLORS = ['#f5a623', '#2ac17b', '#377dff', '#8b5cf6', '#17c9d4', '#f472b6', '#a3e635', '#fb7185', '#22c55e', '#60a5fa', '#e879f9', '#14b8a6', '#facc15', '#f97316', '#818cf8', '#84cc16', '#06b6d4', '#c084fc', '#4ade80', '#fda4af', '#38bdf8', '#eab308', '#34d399', '#fb923c', '#a78bfa']
 FIND_COLORS = ['#ffd23f', '#3ddc5a', '#3fe0e8', '#ff9f1c', '#b8f23f', '#ff5fa2', '#ffe9a8', '#5cf2c4', '#f2a65a', '#7cc7ff', '#e070ff', '#ff7b5c', '#c8ff7a']
@@ -217,6 +220,8 @@ def small(m):
 
 
 def model(name):
+    if CLOUD_ONNX:
+        return name
     if name not in _cache:
         f = os.path.join(MODELS, f'unet_{name}_mc_guided.pt')
         # Git LFS checkouts may contain a 130-byte metadata pointer, not weights.
@@ -272,6 +277,9 @@ def load_all():
 
 
 def predict(m, x, o, size):
+    if CLOUD_ONNX:
+        from onnx_runtime import predict_unet
+        return predict_unet(m, x, o, size)
     t = torch.tensor(np.stack([x / 255, o])[None], dtype=torch.float32, device=DEVICE)
     with torch.inference_mode():
         p = torch.nn.functional.interpolate(m(t).softmax(1), size, mode='bilinear')[0].cpu().numpy()
@@ -297,10 +305,19 @@ def biggest(m):
     return b > 0
 
 
+def cloud_scale(img):
+    if CLOUD_ONNX and max(img.shape) > 1024:
+        H,W=img.shape
+        scale=1024/max(H,W)
+        return cv2.resize(img,(max(1,round(W*scale)),max(1,round(H*scale))),interpolation=cv2.INTER_AREA)
+    return img
+
 def read2d(path):
     if path.lower().endswith('.dcm'):
         import pydicom
         ds = pydicom.dcmread(path)
+        if CLOUD_ONNX and int(ds.Rows)*int(ds.Columns)*int(getattr(ds,'NumberOfFrames',1)) > 16_000_000:
+            raise ValueError('Онлайн туршилтад DICOM-ийн нийт пиксел 16 сая хүртэл байна.')
         img = np.asarray(ds.pixel_array)
         if img.ndim > 2:
             img = img[img.shape[0] // 2]
@@ -315,10 +332,12 @@ def read2d(path):
         img = np.clip((img - low) / max(high - low, 1) * 255, 0, 255).astype(np.uint8)
         if getattr(ds, 'PhotometricInterpretation', '') == 'MONOCHROME1':
             img = 255 - img
-        return img
+        return cloud_scale(img)
     from PIL import Image, ImageOps
     try:
         with Image.open(path) as source:
+            if CLOUD_ONNX and source.width*source.height > 16_000_000:
+                raise ValueError('Онлайн туршилтад зураг 16 сая пикселээс бага байна.')
             source = ImageOps.exif_transpose(source)
             if getattr(source, 'n_frames', 1) > 1:
                 source.seek(source.n_frames // 2)
@@ -326,9 +345,23 @@ def read2d(path):
     except Exception as exc:
         raise ValueError('Image could not be read. Supported formats: PNG, JPG, BMP, TIFF, WebP, DICOM.') from exc
     low, high = float(img.min()), float(img.max())
-    return (255 * (img - low) / max(high - low, 1)).astype(np.uint8)
+    return cloud_scale((255 * (img - low) / max(high - low, 1)).astype(np.uint8))
 
-def xray_organs(img):
+def xray_organs(img, guide_path=None):
+    if guide_path:
+        from PIL import Image
+        with Image.open(guide_path) as guide:
+            if guide.width*guide.height > 16_000_000:
+                raise ValueError('Эрхтний маск хэт том байна.')
+            raw=np.asarray(guide)
+        if raw.ndim!=2 or not np.isin(raw,(0,1,2,3)).all():
+            raise ValueError('Рентгенийн маск: нэг сувагтай PNG, 0=дэвсгэр, 1=баруун уушги, 2=зүүн уушги, 3=зүрх.')
+        if abs(raw.shape[1]/raw.shape[0]-img.shape[1]/img.shape[0]) > .02:
+            raise ValueError('Рентген ба эрхтний маскны харьцаа таарахгүй байна.')
+        return cv2.resize(raw.astype(np.uint8),(img.shape[1],img.shape[0]),interpolation=cv2.INTER_NEAREST)
+    if CLOUD_ONNX:
+        from onnx_runtime import xray_guide
+        return xray_guide(img)
     if 'pspnet' not in _cache:
         import torchxrayvision as xrv
         _cache['pspnet'] = xrv.baseline_models.chestx_det.PSPNet().eval()
@@ -353,7 +386,7 @@ def check(m, lo, hi, text):
         raise ValueError(text)
 
 
-def analyze(path, kind, organ='элэг', out='result.png', progress=None):
+def analyze(path, kind, organ='элэг', out='result.png', progress=None, guide_path=None):
     progress = progress or (lambda _message: None)
     if kind not in ('xray', 'ct', 'mri', 'us'):
         raise ValueError('Төрөл нь xray, ct, mri, us-ийн аль нэг байна')
@@ -361,7 +394,7 @@ def analyze(path, kind, organ='элэг', out='result.png', progress=None):
         progress('Рентген зургийг уншиж, чиглүүлэгч маск бэлтгэж байна')
         img = read2d(path)
         H, W = img.shape
-        org = xray_organs(img)
+        org = xray_organs(img, guide_path)
         check(np.isin(org, (1, 2)), 0.08, 0.7, 'Уушги олдсонгүй. Цээжний урд талын рентген зураг оруулна уу')
         progress('Рентген AI загварыг ажиллуулж байна')
         m = model('xray')
@@ -393,40 +426,58 @@ def analyze(path, kind, organ='элэг', out='result.png', progress=None):
         progress('CT эзлэхүүнээс эрхтний чиглүүлэгч маск үүсгэж байна')
         if not path.endswith(('.nii', '.nii.gz')):
             raise ValueError('CT-г .nii эсвэл .nii.gz файлаар оруулна уу')
-        seg = os.path.join(tempfile.mkdtemp(), 'ts.nii.gz')
-        executable = shutil.which('TotalSegmentator')
-        bundled = os.path.join(os.path.dirname(sys.executable), 'TotalSegmentator.exe')
-        if os.path.exists(bundled):
-            executable = bundled
-        if not executable:
-            raise RuntimeError('TotalSegmentator executable not found.')
-        roi_subset = [
-            'spleen', 'kidney_right', 'kidney_left', 'gallbladder', 'liver',
-            'stomach', 'pancreas', 'adrenal_gland_right', 'adrenal_gland_left',
-            'lung_upper_lobe_left', 'lung_lower_lobe_left', 'lung_upper_lobe_right',
-            'lung_middle_lobe_right', 'lung_lower_lobe_right', 'esophagus',
-            'trachea', 'thyroid_gland', 'small_bowel', 'duodenum', 'colon',
-            'urinary_bladder', 'prostate', 'heart', 'aorta', 'brain', 'skull',
-        ]
-        subprocess.run([
-            executable, '-i', path, '-o', seg, '--fast', '--roi_subset',
-            *roi_subset, '--ml',
-        ], check=True)
+        if guide_path:
+            seg=guide_path
+        elif CLOUD_ONNX:
+            raise ValueError('Онлайн CT шинжилгээнд ижил эзлэхүүний TotalSegmentator эрхтний маск .nii/.nii.gz шаардлагатай.')
+        else:
+            seg = os.path.join(tempfile.mkdtemp(), 'ts.nii.gz')
+            executable = shutil.which('TotalSegmentator')
+            bundled = os.path.join(os.path.dirname(sys.executable), 'TotalSegmentator.exe')
+            if os.path.exists(bundled):
+                executable = bundled
+            if not executable:
+                raise RuntimeError('TotalSegmentator executable not found.')
+            roi_subset = [
+                'spleen', 'kidney_right', 'kidney_left', 'gallbladder', 'liver',
+                'stomach', 'pancreas', 'adrenal_gland_right', 'adrenal_gland_left',
+                'lung_upper_lobe_left', 'lung_lower_lobe_left', 'lung_upper_lobe_right',
+                'lung_middle_lobe_right', 'lung_lower_lobe_right', 'esophagus',
+                'trachea', 'thyroid_gland', 'small_bowel', 'duodenum', 'colon',
+                'urinary_bladder', 'prostate', 'heart', 'aorta', 'brain', 'skull',
+            ]
+            subprocess.run([
+                executable, '-i', path, '-o', seg, '--fast', '--roi_subset',
+                *roi_subset, '--ml',
+            ], check=True)
         progress('CT дүрсний зүслэгүүдийг уншиж байна')
-        vol = nib.as_closest_canonical(nib.load(path)).get_fdata(dtype=np.float32)
-        ts = np.round(nib.as_closest_canonical(nib.load(seg)).get_fdata(dtype=np.float32)).astype(np.int16)
-        organ_areas = [np.isin(ts, oids).sum((0, 1)) for oids, _, _ in CT_ORGANS]
-        min_area = max(24, int(0.0005 * ts.shape[0] * ts.shape[1]))
-        visible = np.stack([areas > min_area for areas in organ_areas], axis=0)
-        visible_count = visible.sum(0)
-        total_area = np.stack(organ_areas, axis=0).sum(0)
-        if visible_count.max() == 0:
-            raise ValueError('No segmented organs were found in this CT volume.')
-        z = int(np.argmax(visible_count * (int(total_area.max()) + 1) + total_area))
-        all_ids = tuple(sorted({value for oids, _, _ in CT_ORGANS for value in oids}))
+        source_nii, guide_nii = nib.load(path), nib.load(seg)
+        if len(source_nii.shape)!=3 or source_nii.shape!=guide_nii.shape or not np.allclose(source_nii.affine,guide_nii.affine,atol=.01):
+            raise ValueError('CT ба эрхтний маск ижил 3D хэмжээ, координаттай байх ёстой.')
+        if CLOUD_ONNX and (np.prod(source_nii.shape)>16_000_000 or max(source_nii.shape[:2])>1024):
+            raise ValueError('Онлайн CT туршилтын эзлэхүүн 16 сая воксель хүртэл, зүсэлт 1024 хүртэл байна.')
+        source_nii=nib.as_closest_canonical(source_nii)
+        guide_nii=nib.as_closest_canonical(guide_nii)
+        min_area=max(24,int(.0005*source_nii.shape[0]*source_nii.shape[1]))
+        all_ids=tuple(sorted({value for oids,_,_ in CT_ORGANS for value in oids}))
+        scores=[]
+        # Materialize each file once in bounded cloud volume; scan mask
+        # slice-by-slice without constructing full boolean volumes per organ.
+        ts=np.asarray(guide_nii.dataobj,dtype=np.float32)
+        for zidx in range(ts.shape[2]):
+            plane=ts[:,:,zidx]
+            if not np.isfinite(plane).all() or plane.min()<0 or plane.max()>1000 or np.max(np.abs(plane-np.rint(plane)))>.001:
+                raise ValueError('CT маск нь бүхэл тоон эрхтний ID-тай байх ёстой.')
+        ts=ts.astype(np.int16)
+        for zidx in range(ts.shape[2]):
+            slice_mask=ts[:,:,zidx]
+            areas=[int(np.isin(slice_mask,oids).sum()) for oids,_,_ in CT_ORGANS]
+            scores.append((sum(v>min_area for v in areas),sum(areas)))
+        z=max(range(len(scores)),key=scores.__getitem__)
+        if scores[z][0]==0: raise ValueError('CT маскт танигдсан эрхтэн алга.')
+        sl=(np.clip((np.asarray(source_nii.dataobj[:,:,z],dtype=np.float32)+200)/500,0,1)*255).astype(np.uint8)
         progress('CT AI загварыг ажиллуулж байна')
-        m = model('ct')
-        sl = (np.clip((vol[:, :, z] + 200) / 500, 0, 1) * 255).astype(np.uint8)
+        m=model('ct')
         lab, p = predict(m, gray(sl), small(np.isin(ts[:, :, z], all_ids)), sl.shape)
         lab = merge(lab, p)
         rot = lambda a: np.ascontiguousarray(np.flip(np.rot90(a, axes=(-2, -1)), -1))
@@ -445,4 +496,5 @@ def analyze(path, kind, organ='элэг', out='result.png', progress=None):
                         'area_pct': round(100 * float(o['mask'].sum()) / o['mask'].size, 2)}
                        for o in organs], f, ensure_ascii=False)
         return findings_out
+
 
