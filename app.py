@@ -718,7 +718,7 @@ install(app, db)
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "version": "guest-v1"}
+    return {"status": "ok", "version": "guest-v2-torch-2.12.1"}
 
 
 @app.get("/features.js")
